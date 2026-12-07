@@ -16,6 +16,7 @@
 #include "audio/RenderJob.h"
 #include "audio/GainLimits.h"
 #include "audio/SoundFontPresetReader.h"
+#include "audio/SoundFontLibraryCatalog.h"
 #include "audio/SfzValidator.h"
 #include "exporting/ExportSettings.h"
 #include "import_export/MusicXmlImporter.h"
@@ -1051,6 +1052,15 @@ namespace
         label << (assignment.sampleLibraryPath.empty()
             ? juce::String("No library selected")
             : juce::String(assignment.sampleLibraryPath.filename().string()));
+        if (assignment.backendType == mw::core::SampleBackendType::SF2
+            && !mw::audio::SoundFontLibraryCatalog::isAvailable(assignment.sampleLibraryPath))
+            label << " [missing / unreadable - choose a library]";
+        else if (assignment.backendType == mw::core::SampleBackendType::SFZ)
+        {
+            std::error_code error;
+            if (!std::filesystem::is_regular_file(assignment.sampleLibraryPath, error))
+                label << " [missing - choose a library]";
+        }
         return label;
     }
 
@@ -12200,8 +12210,8 @@ namespace mw::gui
         attachAlbumArtToggle.setTooltip("MP3-only render option. When Output Format is MP3, checking this opens an image picker for PNG/JPG album art to embed in the rendered MP3.");
         albumArtStatusLabel.setTooltip("Shows the selected MP3 album art image. Album art is unavailable for WAV, FLAC, OGG, M4A, and MIDI export in this build.");
         exportFolderButton.setTooltip("Choose the folder where rendered audio and MIDI files will be written.");
-        browseSoundFontButton.setTooltip("Choose a SoundFont file or folder for SF2 playback and rendering.");
-        refreshSoundFontsButton.setTooltip("Rescan the selected SoundFont location for available presets.");
+        browseSoundFontButton.setTooltip("Choose an installed SF2/SF3 file for preview and rendering; unavailable files are rejected.");
+        refreshSoundFontsButton.setTooltip("Refresh installed SoundFont choices, dropping missing or invalid files without replacing saved assignments.");
         sfzButton.setTooltip("Choose an SFZ file or folder for SFZ playback and rendering.");
         refreshSfzButton.setTooltip("Rescan the selected SFZ location for available instruments.");
         sfzTestButton.setTooltip("Render a short test note through the selected SFZ setup.");
@@ -12253,7 +12263,7 @@ namespace mw::gui
         labelAndControl(exportFolderLabel, exportFolderBox, "Folder where renders and exports will be saved.");
         projectDefaultsLabel.setTooltip("Default playback/rendering library settings for the whole project.");
         labelAndControl(soundFontLabel, soundFontCombo, "Choose the SoundFont preset list used for SF2 instruments.");
-        soundFontPathBox.setTooltip("Current SoundFont file or folder path.");
+        soundFontPathBox.setTooltip("Selected SF2/SF3 file path. Missing saved files remain visible for recovery; unavailable files never appear in the library list.");
         labelAndControl(backendLabel, backendCombo, "Choose the project default backend before importing or adding tracks. Supported VST3 and CLAP instruments can run in native live track/project previews when compatible, with safe rendered fallback; SF2/SF3 and SFZ use their established playback/render paths.");
         labelAndControl(sfzLabel, sfzCombo, "Choose the SFZ instrument used by the project defaults.");
         sfzPathBox.setTooltip("Current SFZ file or folder path.");
@@ -20681,10 +20691,9 @@ namespace mw::gui
 
         exportFolderBox.setText(exportFolderOrWorkspaceDefault(preferences.lastExportFolder).string());
 
-        if (!preferences.lastSoundFontPath.empty() && std::filesystem::exists(preferences.lastSoundFontPath))
-            soundFontPathBox.setText(preferences.lastSoundFontPath.string());
-        else
-            soundFontPathBox.setText(mw::app::AppPaths::soundFontsFolder().string());
+        // Keep an unavailable saved path visible for recovery rather than
+        // replacing it with the library directory or another instrument.
+        soundFontPathBox.setText(preferences.lastSoundFontPath.string(), juce::dontSendNotification);
 
         if (!preferences.lastSfzPath.empty() && std::filesystem::exists(preferences.lastSfzPath))
             sfzPathBox.setText(preferences.lastSfzPath.string());
@@ -23102,7 +23111,14 @@ namespace mw::gui
                 const auto file = chooser.getResult();
                 if (file == juce::File{}) return;
 
-                soundFontPathBox.setText(file.getFullPathName());
+                if (!mw::audio::SoundFontLibraryCatalog::isAvailable(
+                        std::filesystem::path(file.getFullPathName().toStdString())))
+                {
+                    logMessage("SoundFont selection rejected: the chosen file is missing, corrupt, or contains no readable presets: "
+                        + file.getFullPathName());
+                    return;
+                }
+                soundFontPathBox.setText(file.getFullPathName(), juce::dontSendNotification);
                 refreshSoundFontList();
                 refreshPresetListFromSelectedSoundFont();
                 logMessage("Selected SoundFont: " + file.getFullPathName());
@@ -25226,6 +25242,37 @@ void MainComponent::openAudioRecorderWindow()
         {
             job.keepStemFilesMask = 0;
             job.usePreviewEffectTailPolicy = true;
+
+            // Preflight BEFORE starting the worker. A vanished or unreadable
+            // SoundFont must explain a silent preview rather than flashing
+            // "Render" and returning the player to the beginning.
+            const auto& tracks = job.project.getTracks();
+            const bool hasSoloTrack = std::any_of(tracks.begin(), tracks.end(), [](const auto& track)
+            {
+                return track.getSolo() && !track.getMuted();
+            });
+            for (const auto& track : tracks)
+            {
+                if (track.isAudioClipTrack() || track.getMuted()
+                    || (hasSoloTrack && !track.getSolo()) || track.getNotes().empty()
+                    || track.getInstrument().backendType != mw::core::SampleBackendType::SF2)
+                    continue;
+
+                const auto& assignedPath = track.getInstrument().sampleLibraryPath;
+                const auto path = assignedPath.empty() ? job.soundFontPath : assignedPath;
+                if (!mw::audio::SoundFontLibraryCatalog::isAvailable(path))
+                {
+                    const juce::String message = "Cannot preview MIDI track '"
+                        + juce::String(track.getName()) + "'.\n\nThe SoundFont is missing, invalid, or has no readable presets:\n"
+                        + juce::String(path.empty() ? "(none selected)" : path.string())
+                        + "\n\nChoose a valid SF2/SF3 file using Change Library or Project Defaults."
+                          " The saved track assignment has not been changed.";
+                    logMessage("Preview unavailable: " + message);
+                    juce::AlertWindow::showMessageBoxAsync(
+                        juce::AlertWindow::WarningIcon, "SoundFont needed for preview", message);
+                    return;
+                }
+            }
         }
 
         if (projectContainsVst3Track(job.project))
@@ -31107,63 +31154,47 @@ mw::audio::RenderJob MainComponent::createRenderJobSnapshot() const
 
 void MainComponent::refreshSoundFontList()
     {
-        detectedSoundFonts.clear();
+        // The selector is a catalog of AVAILABLE SoundFonts, never a history of
+        // saved paths. A missing saved assignment stays in project metadata.
+        const auto selectedPath = std::filesystem::path(soundFontPathBox.getText().toStdString());
+        detectedSoundFonts = mw::audio::SoundFontLibraryCatalog::scan(
+            mw::app::AppPaths::soundFontsFolder(), selectedPath);
         soundFontCombo.clear(juce::dontSendNotification);
 
-        const auto folder = mw::app::AppPaths::soundFontsFolder();
-
-        if (std::filesystem::exists(folder))
-        {
-            for (const auto& entry : std::filesystem::directory_iterator(folder))
-            {
-                if (!entry.is_regular_file())
-                    continue;
-
-                auto ext = entry.path().extension().string();
-
-                for (auto& c : ext)
-                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-
-                if (ext == ".sf2" || ext == ".sf3")
-                    detectedSoundFonts.push_back(entry.path());
-            }
-        }
-
-        std::sort(
-            detectedSoundFonts.begin(),
-            detectedSoundFonts.end(),
-            [](const auto& a, const auto& b)
-            {
-                return a.filename().string() < b.filename().string();
-            }
-        );
-
+        int selectedId = 0;
         for (int i = 0; i < static_cast<int>(detectedSoundFonts.size()); ++i)
-            soundFontCombo.addItem(detectedSoundFonts[static_cast<std::size_t>(i)].filename().string(), i + 1);
-
-        if (!detectedSoundFonts.empty())
         {
-            int selectedIndex = 0;
-            const auto currentPath = std::filesystem::path(soundFontPathBox.getText().toStdString());
-
-            for (int i = 0; i < static_cast<int>(detectedSoundFonts.size()); ++i)
+            const auto& file = detectedSoundFonts[static_cast<std::size_t>(i)];
+            juce::String label(file.filename().string());
+            const auto duplicates = std::count_if(detectedSoundFonts.begin(), detectedSoundFonts.end(), [&file](const auto& candidate)
             {
-                if (detectedSoundFonts[static_cast<std::size_t>(i)] == currentPath)
-                {
-                    selectedIndex = i;
-                    break;
-                }
-            }
+                return candidate.filename() == file.filename();
+            });
+            if (duplicates > 1)
+                label << " [" << juce::String(file.parent_path().string()) << "]";
+            soundFontCombo.addItem(label, i + 1);
+            if (!selectedPath.empty() && pathsReferToSameLocation(file, selectedPath))
+                selectedId = i + 1;
+        }
 
-            soundFontCombo.setSelectedId(selectedIndex + 1, juce::sendNotification);
-            soundFontPathBox.setText(detectedSoundFonts[static_cast<std::size_t>(selectedIndex)].string(), juce::dontSendNotification);
-            logMessage("SoundFont library auto-scanned. Found " + juce::String(static_cast<int>(detectedSoundFonts.size())) + " .sf2/.sf3 file(s).");
-        }
+        // Only auto-select when the user has no previous/saved path at all.
+        // Never silently substitute a different SoundFont for an unavailable one.
+        if (selectedId == 0 && selectedPath.empty() && !detectedSoundFonts.empty())
+            selectedId = 1;
+
+        soundFontCombo.setSelectedId(selectedId, juce::dontSendNotification);
+        if (selectedId > 0)
+            soundFontPathBox.setText(
+                detectedSoundFonts[static_cast<std::size_t>(selectedId - 1)].string(),
+                juce::dontSendNotification);
+        else if (!selectedPath.empty())
+            logMessage("SoundFont unavailable or has no readable presets: " + selectedPath.string()
+                + ". Select an installed SF2/SF3 file. The saved path was not changed.");
+
+        if (detectedSoundFonts.empty())
+            logMessage("No readable SF2/SF3 files found. Add a SoundFont or use Browse to select one.");
         else
-        {
-            soundFontPathBox.setText(folder.string());
-            logMessage("SoundFont library auto-scan found no .sf2/.sf3 files in: " + folder.string());
-        }
+            logMessage("Available SoundFonts: " + juce::String(static_cast<int>(detectedSoundFonts.size())) + ".");
     }
 
     std::filesystem::path MainComponent::getSelectedSoundFontPath() const
@@ -31900,11 +31931,9 @@ void MainComponent::refreshSoundFontList()
             }
             else if (needsDefaultInstrumentName)
             {
-                assignment.displayName = "Acoustic Grand Piano";
-                assignment.normalizedName = "piano";
-                assignment.presetName = "Acoustic Grand Piano";
-                assignment.midiBank = 0;
-                assignment.midiProgram = 0;
+                assignment.displayName = "No SoundFont preset available";
+                assignment.normalizedName = "soundfont unavailable";
+                assignment.presetName = "No SoundFont preset available";
             }
         }
 
@@ -32003,6 +32032,9 @@ void MainComponent::refreshSoundFontList()
         if (currentProject)
         {
             captureProjectUserSettings();
+            if (appliedProjectBackendId == 1 &&
+                !mw::audio::SoundFontLibraryCatalog::isAvailable(getProjectDefaultLibraryPath(mw::core::SampleBackendType::SF2)))
+                logMessage("Project Defaults: no usable SF2/SF3 selected. Future SF2 tracks will need a valid SoundFont before they can preview or render.");
 
             if (appliedProjectBackendId == 3)
             {
@@ -32063,6 +32095,14 @@ void MainComponent::refreshSoundFontList()
             return;
         }
 
+        if (backendType == mw::core::SampleBackendType::SF2
+            && !mw::audio::SoundFontLibraryCatalog::isAvailable(libraryPath))
+        {
+            logMessage("Change Library: the chosen SoundFont is missing, invalid, or has no presets: "
+                + libraryPath.string() + ". The track assignment was left unchanged.");
+            return;
+        }
+
         const auto instrumentBeforeApply = track.getInstrument();
         auto assignment = instrumentBeforeApply;
         assignment.backendType = backendType;
@@ -32088,11 +32128,9 @@ void MainComponent::refreshSoundFontList()
             }
             else if (assignment.displayName.empty() || assignment.displayName == "Default Instrument")
             {
-                assignment.displayName = "Acoustic Grand Piano";
-                assignment.normalizedName = "piano";
-                assignment.presetName = "Acoustic Grand Piano";
-                assignment.midiBank = 0;
-                assignment.midiProgram = 0;
+                assignment.displayName = "No SoundFont preset available";
+                assignment.normalizedName = "soundfont unavailable";
+                assignment.presetName = "No SoundFont preset available";
             }
         }
 
@@ -32645,7 +32683,7 @@ void MainComponent::refreshSoundFontList()
 
         if (!state.instrumentPresets.empty())
         {
-            int selectedId = 1;
+            int selectedId = 0;
 
             for (int i = 0; i < static_cast<int>(state.instrumentPresets.size()); ++i)
             {
@@ -32664,21 +32702,10 @@ void MainComponent::refreshSoundFontList()
             return;
         }
 
-        const auto& instruments = gmInstruments();
-        int selectedId = 1;
-
-        for (int i = 0; i < static_cast<int>(instruments.size()); ++i)
-        {
-            juce::String label;
-            label << instruments[static_cast<std::size_t>(i)].name
-                  << " (GM " << instruments[static_cast<std::size_t>(i)].program << ")";
-            state.instrumentCombo.addItem(label, i + 1);
-
-            if (instruments[static_cast<std::size_t>(i)].program == assignment.midiProgram)
-                selectedId = i + 1;
-        }
-
-        state.instrumentCombo.setSelectedId(selectedId, juce::dontSendNotification);
+        // A missing SF2/SF3 library must not produce phantom General MIDI
+        // instrument choices. Preserve the saved track assignment for repair.
+        state.instrumentCombo.setTextWhenNothingSelected("No usable SoundFont presets");
+        state.instrumentCombo.setTextWhenNoChoicesAvailable("No usable SoundFont presets");
         refreshPianoRollTrackSoundLibraryDisplay(state);
         state.suppressInstrumentChange = false;
     }
@@ -32721,6 +32748,14 @@ void MainComponent::refreshSoundFontList()
             return;
         }
 
+        if (backendType == mw::core::SampleBackendType::SF2
+            && !mw::audio::SoundFontLibraryCatalog::isAvailable(libraryPath))
+        {
+            logMessage("Piano Roll Change Library: the chosen SoundFont is missing, invalid, or has no presets: "
+                + libraryPath.string() + ". The track assignment was preserved.");
+            return;
+        }
+
         auto assignment = state.hasPendingInstrumentAssignment ? state.pendingInstrumentAssignment : track.getInstrument();
         assignment.backendType = backendType;
         assignment.sampleLibraryPath = libraryPath;
@@ -32748,14 +32783,7 @@ void MainComponent::refreshSoundFontList()
                 assignment.midiBank = preset.bank;
                 assignment.midiProgram = preset.program;
             }
-            else if (assignment.displayName.empty() || assignment.displayName == "Default Instrument")
-            {
-                assignment.displayName = "Acoustic Grand Piano";
-                assignment.normalizedName = "piano";
-                assignment.presetName = "Acoustic Grand Piano";
-                assignment.midiBank = 0;
-                assignment.midiProgram = 0;
-            }
+            // No synthesized General MIDI fallback for unreadable libraries.
         }
 
         if (instrumentAssignmentsEqual(track.getInstrument(), assignment))
@@ -32909,19 +32937,6 @@ void MainComponent::refreshSoundFontList()
                     assignment.sampleLibraryPath = getProjectDefaultLibraryPath(mw::core::SampleBackendType::SF2);
                 assignment.sampleLibraryDisplayName = assignment.sampleLibraryPath.empty() ? std::string() : assignment.sampleLibraryPath.filename().string();
             }
-        }
-        else if (instrumentIndex >= 0 && instrumentIndex < static_cast<int>(gmInstruments().size()))
-        {
-            const auto& selected = gmInstruments()[static_cast<std::size_t>(instrumentIndex)];
-            assignment.displayName = selected.name;
-            assignment.normalizedName = selected.normalizedName;
-            assignment.presetName = selected.name;
-            assignment.midiProgram = selected.program;
-            assignment.backendType = mw::core::SampleBackendType::SF2;
-            assignment.vst3 = {};
-            if (assignment.sampleLibraryPath.empty())
-                assignment.sampleLibraryPath = getProjectDefaultLibraryPath(mw::core::SampleBackendType::SF2);
-            assignment.sampleLibraryDisplayName = assignment.sampleLibraryPath.empty() ? std::string() : assignment.sampleLibraryPath.filename().string();
         }
 
         const auto committed = track.getInstrument();
@@ -33282,15 +33297,19 @@ void MainComponent::refreshSoundFontList()
                 detectedSfzFiles.push_back(path);
         };
 
-        if (std::filesystem::exists(folder))
+        std::error_code scanError;
+        if (std::filesystem::is_directory(folder, scanError))
         {
             // First add the public, top-level SFZ options. When a top-level
             // Name.sfz has a sibling Name/ folder, that folder is treated as
             // the pack root for instrument folders/includes and is not expanded into a
             // long list of internal SFZ options.
-            for (const auto& entry : std::filesystem::directory_iterator(folder))
+            for (std::filesystem::directory_iterator it(folder, std::filesystem::directory_options::skip_permission_denied, scanError), end;
+                 !scanError && it != end; it.increment(scanError))
             {
-                if (!entry.is_regular_file() || !isSfzFile(entry.path()))
+                const auto& entry = *it;
+                std::error_code entryError;
+                if (!entry.is_regular_file(entryError) || !isSfzFile(entry.path()))
                     continue;
 
                 addSfzPath(entry.path());
@@ -33300,9 +33319,12 @@ void MainComponent::refreshSoundFontList()
                     sidecarFolders.insert(std::filesystem::absolute(sidecarFolder).lexically_normal());
             }
 
-            for (std::filesystem::recursive_directory_iterator it(folder), end; it != end; ++it)
+            scanError.clear();
+            for (std::filesystem::recursive_directory_iterator it(folder, std::filesystem::directory_options::skip_permission_denied, scanError), end;
+                 !scanError && it != end; it.increment(scanError))
             {
-                if (it->is_directory())
+                std::error_code entryError;
+                if (it->is_directory(entryError))
                 {
                     const auto normalizedDir = std::filesystem::absolute(it->path()).lexically_normal();
                     if (sidecarFolders.count(normalizedDir) > 0)
@@ -33312,7 +33334,7 @@ void MainComponent::refreshSoundFontList()
                     }
                 }
 
-                if (it->is_regular_file() && isSfzFile(it->path()))
+                if (it->is_regular_file(entryError) && isSfzFile(it->path()))
                     addSfzPath(it->path());
             }
         }
@@ -33407,12 +33429,9 @@ void MainComponent::refreshSoundFontList()
     {
         detectedPresets.clear();
 
-        const auto soundFontPath =
-            getSelectedSoundFontPath().empty()
-                ? std::filesystem::path(soundFontPathBox.getText().toStdString())
-                : getSelectedSoundFontPath();
+        const auto soundFontPath = getSelectedSoundFontPath();
 
-        if (!soundFontPath.empty() && std::filesystem::exists(soundFontPath))
+        if (!soundFontPath.empty())
         {
             detectedPresets = mw::audio::SoundFontPresetReader::readPresets(soundFontPath);
 
@@ -33426,7 +33445,7 @@ void MainComponent::refreshSoundFontList()
             }
             else
             {
-                logMessage("No presets found in selected SoundFont; using General MIDI fallback list.");
+                logMessage("Selected SoundFont has no readable presets. Choose a valid SF2/SF3 file.");
             }
         }
 
@@ -33573,50 +33592,32 @@ void MainComponent::refreshSoundFontList()
             return;
         }
 
-        if (selectedTrackBackend == mw::core::SampleBackendType::SF2
+        // Use the owning track's library when one was saved, even if it has
+        // since gone missing. Never show presets from a different SoundFont.
+        const auto soundFontPath = selectedTrackBackend == mw::core::SampleBackendType::SF2
             && !selectedTrackLibraryPath.empty()
-            && std::filesystem::exists(selectedTrackLibraryPath))
+            ? selectedTrackLibraryPath : getSelectedSoundFontPath();
+        detectedPresets = mw::audio::SoundFontPresetReader::readPresets(soundFontPath);
+        if (detectedPresets.empty())
         {
-            const auto trackPresets = mw::audio::SoundFontPresetReader::readPresets(selectedTrackLibraryPath);
-            if (!trackPresets.empty())
-                detectedPresets = trackPresets;
-        }
-
-        if (!detectedPresets.empty())
-        {
-            for (int i = 0; i < static_cast<int>(detectedPresets.size()); ++i)
-            {
-                const auto& preset = detectedPresets[static_cast<std::size_t>(i)];
-
-                juce::String label;
-                label << "Bank "
-                      << preset.bank
-                      << " / Program "
-                      << preset.program
-                      << " - "
-                      << preset.name;
-
-                instrumentCombo.addItem(label, i + 1);
-            }
-
-            instrumentCombo.setSelectedId(1, juce::dontSendNotification);
+            instrumentCombo.setTextWhenNothingSelected("No usable SoundFont presets");
+            instrumentCombo.setTextWhenNoChoicesAvailable("No usable SoundFont presets");
             return;
         }
 
-        const auto& instruments = gmInstruments();
-
-        for (int i = 0; i < static_cast<int>(instruments.size()); ++i)
+        int selectedId = selectedTrackBackend == mw::core::SampleBackendType::SF2 ? 0 : 1;
+        for (int i = 0; i < static_cast<int>(detectedPresets.size()); ++i)
         {
+            const auto& preset = detectedPresets[static_cast<std::size_t>(i)];
             juce::String label;
-            label << instruments[static_cast<std::size_t>(i)].name
-                  << " (GM "
-                  << instruments[static_cast<std::size_t>(i)].program
-                  << ")";
-
+            label << "Bank " << preset.bank << " / Program " << preset.program << " - " << preset.name;
             instrumentCombo.addItem(label, i + 1);
+            if (selectedTrackBackend == mw::core::SampleBackendType::SF2
+                && preset.bank == currentProject->getTracks()[static_cast<std::size_t>(getSelectedTrackIndex())].getInstrument().midiBank
+                && preset.program == currentProject->getTracks()[static_cast<std::size_t>(getSelectedTrackIndex())].getInstrument().midiProgram)
+                selectedId = i + 1;
         }
-
-        instrumentCombo.setSelectedId(1, juce::dontSendNotification);
+        instrumentCombo.setSelectedId(selectedId, juce::dontSendNotification);
     }
 
         bool MainComponent::enforceProjectTrackLimit(mw::core::Project& project, const juce::String& sourceLabel)
@@ -33865,8 +33866,7 @@ void MainComponent::refreshTrackSelector(const mw::core::TrackSelectionSnapshot&
         }
         else
         {
-            const int gmIndex = findInstrumentIndexForAssignment(track.getInstrument());
-            instrumentCombo.setSelectedId(gmIndex + 1, juce::dontSendNotification);
+            instrumentCombo.setSelectedId(0, juce::dontSendNotification);
         }
 
         muteToggle.setToggleState(track.getMuted(), juce::dontSendNotification);
@@ -34043,33 +34043,19 @@ void MainComponent::refreshTrackSelector(const mw::core::TrackSelectionSnapshot&
                 assignment.midiProgram = selected.program;
                 assignment.backendType = mw::core::SampleBackendType::SF2;
                 assignment.sampleLibraryPath =
-                    (!track.getInstrument().sampleLibraryPath.empty() && track.getInstrument().backendType == mw::core::SampleBackendType::SF2)
+                    !track.getInstrument().sampleLibraryPath.empty() && track.getInstrument().backendType == mw::core::SampleBackendType::SF2
                         ? track.getInstrument().sampleLibraryPath
-                        : getProjectDefaultLibraryPath(mw::core::SampleBackendType::SF2);
+                        : getSelectedSoundFontPath();
                 assignment.sampleLibraryDisplayName = assignment.sampleLibraryPath.empty() ? std::string() : assignment.sampleLibraryPath.filename().string();
                 assignment.vst3 = {};
 
                 track.setInstrumentAssignment(assignment);
             }
         }
-        else if (instrumentIndex >= 0 && instrumentIndex < static_cast<int>(gmInstruments().size()))
+        else
         {
-            const auto& selected = gmInstruments()[static_cast<std::size_t>(instrumentIndex)];
-            auto assignment = track.getInstrument();
-
-            assignment.displayName = selected.name;
-            assignment.normalizedName = selected.normalizedName;
-            assignment.presetName = selected.name;
-            assignment.midiProgram = selected.program;
-            assignment.backendType = mw::core::SampleBackendType::SF2;
-            assignment.sampleLibraryPath =
-                (!track.getInstrument().sampleLibraryPath.empty() && track.getInstrument().backendType == mw::core::SampleBackendType::SF2)
-                    ? track.getInstrument().sampleLibraryPath
-                    : getProjectDefaultLibraryPath(mw::core::SampleBackendType::SF2);
-            assignment.sampleLibraryDisplayName = assignment.sampleLibraryPath.empty() ? std::string() : assignment.sampleLibraryPath.filename().string();
-            assignment.vst3 = {};
-
-            track.setInstrumentAssignment(assignment);
+            logMessage("Apply Track Settings: no readable SoundFont presets are selected. "
+                "The existing instrument and library assignment was preserved.");
         }
 
         track.setMuted(muteToggle.getToggleState());

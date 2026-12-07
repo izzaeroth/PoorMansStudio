@@ -1,4 +1,5 @@
 #include "audio/ExternalFluidSynthRenderer.h"
+#include "audio/SoundFontLibraryCatalog.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -159,9 +160,11 @@ namespace mw::audio
             return false;
         }
 
-        if (!std::filesystem::exists(request.soundFontPath))
+        if (!mw::audio::SoundFontLibraryCatalog::isAvailable(request.soundFontPath))
         {
-            errorMessage = "SoundFont file was not found: " + request.soundFontPath.string();
+            errorMessage = "SoundFont is missing, unreadable, or has no valid presets: "
+                + request.soundFontPath.string()
+                + ". Choose an installed SF2/SF3 file in Project Defaults or Change Library.";
             return false;
         }
 

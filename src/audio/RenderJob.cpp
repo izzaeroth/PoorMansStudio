@@ -1302,6 +1302,8 @@ namespace
             log(callbacks, "FluidSynth stem command: " + fluidResult.commandLine);
             log(callbacks, fluidResult.message);
             stemRendered = fluidResult.success;
+            if (!stemRendered)
+                result.errorMessage = "SoundFont render failed for " + task.trackName + ": " + fluidResult.message;
         }
 
         if (cancelRequested)
@@ -1312,7 +1314,8 @@ namespace
 
         if (!stemRendered)
         {
-            result.errorMessage = "Failed to render stem for track: " + task.trackName;
+            if (result.errorMessage.empty())
+                result.errorMessage = "Failed to render stem for track: " + task.trackName;
             return result;
         }
 
@@ -1854,11 +1857,14 @@ namespace mw::audio
             log(callbacks, "FluidSynth command: " + fluidResult.commandLine);
             log(callbacks, fluidResult.message);
             renderSuccess = fluidResult.success;
+            if (!renderSuccess)
+                result.message = fluidResult.message;
         }
 
         if (!renderSuccess)
         {
-            result.message = "Audio render failed.";
+            if (result.message.empty())
+                result.message = "Audio render failed.";
             log(callbacks, "ERROR: " + result.message);
             return result;
         }

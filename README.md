@@ -22,6 +22,7 @@ It is intentionally practical: bring in MIDI or score material, clean up tracks,
 ### Instruments And Sound Sources
 
 - Use SF2/SF3 SoundFonts through FluidSynth.
+- SoundFont selectors show only existing SF2/SF3 files with readable presets. If a saved library is moved or unavailable, the project keeps its original assignment and marks it unavailable until you choose a replacement; nothing is substituted automatically.
 - Use SFZ instruments through sfizz-render.
 - Use experimental VST3 instrument plugins through JUCE VST3 hosting.
 - Use experimental CLAP instruments and effects through the CLAP scanner/manager, editor windows, snapshots, offline render paths, and guarded direct/live preview paths.
