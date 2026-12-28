@@ -78,13 +78,14 @@ namespace mw::audio
         bool isRecording() const { return recording.load(); }
         bool isPaused() const { return paused.load(); }
         double getSampleRate() const { return currentSampleRate; }
+        long long getDroppedFrames() const { return droppedFrames.load(); }
         long long getSamplesWritten() const { return samplesWritten.load(); }
         juce::String getCurrentDeviceSummary() const;
         void setInputGainDb(double gainDb);
         bool isLiveEffectMonitorActive() const { return liveEffectMonitorActive.load(); }
-        juce::String getLiveEffectMonitorSummary() const { return liveEffectMonitorSummary; }
+        juce::String getLiveEffectMonitorSummary() const { return monitorFailed.load() ? juce::String("Monitor effects failed. Dry capture continues.") : liveEffectMonitorSummary; }
         bool isRecordEffectActive() const { return writeEffectToOutputFile.load() && effectProcessingActive.load(); }
-        juce::String getRecordEffectSummary() const { return recordEffectSummary; }
+        juce::String getRecordEffectSummary() const { return monitorFailed.load() ? juce::String("Effect chain failed. Check the dry take.") : recordEffectSummary; }
 
     private:
         void audioDeviceAboutToStart(juce::AudioIODevice* device) override;
@@ -120,6 +121,8 @@ namespace mw::audio
         std::atomic<juce::AudioFormatWriter::ThreadedWriter*> activeWriter { nullptr };
         std::atomic<bool> recording { false };
         std::atomic<bool> paused { false };
+        std::atomic<bool> monitorFailed { false };
+        std::atomic<long long> droppedFrames { 0 };
         std::atomic<long long> samplesWritten { 0 };
         std::atomic<float> inputGainDb { 0.0f };
         std::atomic<float> inputGainLinear { 1.0f };

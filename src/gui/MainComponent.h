@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <optional>
 #include <atomic>
+#include <memory>
 #include <cstdint>
 #include <functional>
 #include <thread>
@@ -1603,6 +1604,15 @@ namespace mw::gui
         std::atomic<bool> renderingInProgress { false };
         std::atomic<bool> cancelRenderRequested { false };
         std::thread renderThread;
+        const std::shared_ptr<std::atomic<bool>> acceptUiUpdates = std::make_shared<std::atomic<bool>>(true);
+        template<class Work>
+        void postWhileOpen(Work work) const
+        {
+            juce::MessageManager::callAsync([alive = acceptUiUpdates, work = std::move(work)]() mutable
+            {
+                if (alive->load()) work();
+            });
+        }
 
         std::unique_ptr<juce::FileChooser> activeFileChooser;
     };

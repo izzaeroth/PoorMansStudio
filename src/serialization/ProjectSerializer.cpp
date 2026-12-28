@@ -1,5 +1,8 @@
 #include "serialization/ProjectSerializer.h"
 
+#include "ProjectJson.h"
+#include <locale>
+#include <random>
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -32,6 +35,13 @@ namespace
             else if (c == '\n') output += "\\n";
             else if (c == '\r') output += "\\r";
             else if (c == '\t') output += "\\t";
+            else if (static_cast<unsigned char>(c) < 32)
+            {
+                constexpr char hex[] = "0123456789abcdef";
+                output += "\\u00";
+                output += hex[(c >> 4) & 15];
+                output += hex[c & 15];
+            }
             else output += c;
         }
 
@@ -51,6 +61,36 @@ namespace
                 if (n == 'n') output += '\n';
                 else if (n == 'r') output += '\r';
                 else if (n == 't') output += '\t';
+                else if (n == 'b') output += '\b';
+                else if (n == 'f') output += '\f';
+                else if (n == 'u' && i + 4 < input.size())
+                {
+                    auto cp = std::stoul(input.substr(i+1,4), nullptr, 16);
+                    i+=4;
+                    if (cp>=0xd800 && cp<=0xdbff && i+6<input.size() && input.compare(i+1,2,"\\u")==0)
+                    {
+                        const auto low=std::stoul(input.substr(i+3,4),nullptr,16);
+                        if (low>=0xdc00 && low<=0xdfff)
+                        {
+                            cp=0x10000+((cp-0xd800)<<10)+(low-0xdc00);
+                            i+=6;
+                        }
+                    }
+                    if (cp>=0xd800 && cp<=0xdfff) cp=0xfffd;
+                    auto emit=[&](unsigned long byte){ output+=static_cast<char>(byte); };
+                    if (cp<128) emit(cp);
+                    else
+                    {
+                        if (cp<0x800) emit(0xc0|(cp>>6));
+                        else
+                        {
+                            if (cp<0x10000) emit(0xe0|(cp>>12));
+                            else { emit(0xf0|(cp>>18)); emit(0x80|((cp>>12)&63)); }
+                            emit(0x80|((cp>>6)&63));
+                        }
+                        emit(0x80|(cp&63));
+                    }
+                }
                 else output += n;
             }
             else
@@ -106,61 +146,45 @@ namespace
         return std::string::npos;
     }
 
+    // ProjectJson supplies compact, validated JSON. Inspect only keys owned
+    // by this object. Sequence and track objects reuse several root names.
+    std::size_t memberPosition(const std::string& text, const std::string& pattern)
+    {
+        if (text.empty() || text.front() != '{') return std::string::npos;
+        int depth = 1;
+        for (std::size_t i = 1; i < text.size(); ++i)
+        {
+            const char c = text[i];
+            if (c == '"')
+            {
+                if (depth == 1 && (text[i-1] == ',' || text[i-1] == '{')
+                    && text.compare(i, pattern.size(), pattern) == 0)
+                    return i;
+                while (++i < text.size() && text[i] != '"')
+                    if (text[i] == '\\') ++i;
+            }
+            else if (c == '{' || c == '[') ++depth;
+            else if (c == '}' || c == ']') --depth;
+        }
+        return std::string::npos;
+    }
+
     std::string extractObject(const std::string& text, const std::string& key)
     {
         const auto pattern = "\"" + key + "\":";
-        auto pos = text.find(pattern);
+        auto pos = memberPosition(text, pattern);
         if (pos == std::string::npos) return {};
-
-        pos = text.find('{', pos);
-        if (pos == std::string::npos) return {};
-
+        pos += pattern.size();
+        if (pos >= text.size() || text[pos] != '{') return {};
         const auto end = findMatching(text, pos, '{', '}');
         if (end == std::string::npos) return {};
-
         return text.substr(pos, end - pos + 1);
     }
 
     std::string extractArray(const std::string& text, const std::string& key)
     {
         const auto pattern = "\"" + key + "\":";
-        auto pos = text.find(pattern);
-        if (pos == std::string::npos) return {};
-
-        pos = text.find('[', pos);
-        if (pos == std::string::npos) return {};
-
-        const auto end = findMatching(text, pos, '[', ']');
-        if (end == std::string::npos) return {};
-
-        return text.substr(pos, end - pos + 1);
-    }
-
-    std::string extractLastArray(const std::string& text, const std::string& key)
-    {
-        const auto pattern = "\"" + key + "\":";
-        auto pos = text.rfind(pattern);
-
-        if (pos == std::string::npos)
-            return {};
-
-        pos = text.find('[', pos);
-
-        if (pos == std::string::npos)
-            return {};
-
-        const auto end = findMatching(text, pos, '[', ']');
-
-        if (end == std::string::npos)
-            return {};
-
-        return text.substr(pos, end - pos + 1);
-    }
-
-    std::string extractArrayStrict(const std::string& text, const std::string& key)
-    {
-        const auto pattern = "\"" + key + "\":";
-        auto pos = text.find(pattern);
+        auto pos = memberPosition(text, pattern);
         if (pos == std::string::npos)
             return {};
         pos += pattern.size();
@@ -174,10 +198,10 @@ namespace
         return text.substr(pos, end - pos + 1);
     }
 
-    std::string getStringStrict(const std::string& text, const std::string& key, const std::string& fallback = {})
+    std::string getString(const std::string& text, const std::string& key, const std::string& fallback = {})
     {
         const auto pattern = "\"" + key + "\":";
-        auto pos = text.find(pattern);
+        auto pos = memberPosition(text, pattern);
         if (pos == std::string::npos)
             return fallback;
         pos += pattern.size();
@@ -287,91 +311,35 @@ namespace
         return values;
     }
 
-    std::string getString(const std::string& text, const std::string& key, const std::string& fallback = {})
+    template<typename Integer>
+    std::optional<Integer> integerField(const std::string& text, const std::string& key, Integer fallback)
     {
         const auto pattern = "\"" + key + "\":";
-        auto pos = text.find(pattern);
+        auto pos = memberPosition(text, pattern);
         if (pos == std::string::npos) return fallback;
-
-        pos = text.find('"', pos + pattern.size());
-        if (pos == std::string::npos) return fallback;
-
-        std::string value;
-        bool escaping = false;
-
-        for (std::size_t i = pos + 1; i < text.size(); ++i)
-        {
-            const char c = text[i];
-
-            if (escaping)
-            {
-                value += '\\';
-                value += c;
-                escaping = false;
-                continue;
-            }
-
-            if (c == '\\')
-            {
-                escaping = true;
-                continue;
-            }
-
-            if (c == '"')
-                return unescapeJsonString(value);
-
-            value += c;
-        }
-
-        return fallback;
+        pos += pattern.size();
+        const auto end = text.find_first_of(",}", pos);
+        if (end == std::string::npos) return std::nullopt;
+        Integer result{};
+        const auto parsed = std::from_chars(text.data()+pos, text.data()+end, result);
+        if (parsed.ec == std::errc{} && parsed.ptr == text.data()+end) return result;
+        return std::nullopt;
     }
 
     int getInt(const std::string& text, const std::string& key, int fallback = 0)
     {
-        const auto pattern = "\"" + key + "\":";
-        auto pos = text.find(pattern);
-        if (pos == std::string::npos) return fallback;
-
-        pos += pattern.size();
-
-        while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos])))
-            ++pos;
-
-        try
-        {
-            return std::stoi(text.substr(pos));
-        }
-        catch (...)
-        {
-            return fallback;
-        }
+        return integerField(text, key, fallback).value_or(fallback);
     }
 
     long long getLongLong(const std::string& text, const std::string& key, long long fallback = 0)
     {
-        const auto pattern = "\"" + key + "\":";
-        auto pos = text.find(pattern);
-        if (pos == std::string::npos) return fallback;
-
-        pos += pattern.size();
-
-        while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos])))
-            ++pos;
-
-        try
-        {
-            return std::stoll(text.substr(pos));
-        }
-        catch (...)
-        {
-            return fallback;
-        }
+        return integerField(text, key, fallback).value_or(fallback);
     }
 
     float getFloat(const std::string& text, const std::string& key, float fallback = 0.0f)
     {
         const auto pattern = "\"" + key + "\":";
-        auto pos = text.find(pattern);
+        auto pos = memberPosition(text, pattern);
         if (pos == std::string::npos) return fallback;
 
         pos += pattern.size();
@@ -429,7 +397,7 @@ namespace
     bool getBool(const std::string& text, const std::string& key, bool fallback = false)
     {
         const auto pattern = "\"" + key + "\":";
-        auto pos = text.find(pattern);
+        auto pos = memberPosition(text, pattern);
         if (pos == std::string::npos) return fallback;
 
         pos += pattern.size();
@@ -764,8 +732,8 @@ namespace
         review.active = true;
         review.reviewSessionId = static_cast<mw::core::StableId>(std::max<long long>(0, getLongLong(objectText, "reviewSessionId", 0)));
         review.reviewName = getString(objectText, "reviewName");
-        review.reviewTags = parseStringArray(extractArrayStrict(objectText, "tags"));
-        review.reviewNotes = getStringStrict(objectText, "reviewNotes");
+        review.reviewTags = parseStringArray(extractArray(objectText, "tags"));
+        review.reviewNotes = getString(objectText, "reviewNotes");
         review.regionInTick = getLongLong(objectText, "regionInTick", -1);
         review.regionOutTick = getLongLong(objectText, "regionOutTick", -1);
         review.selectedPassNumber = getInt(objectText, "selectedPassNumber", 0);
@@ -1183,7 +1151,18 @@ namespace mw::serialization
 {
     bool ProjectSerializer::saveToFile(const mw::core::Project& p, const std::filesystem::path& fp)
     {
-        std::ofstream file(fp, std::ios::binary);
+        try
+        {
+        auto temporary = fp;
+        temporary += ".tmp-" + std::to_string(mw::core::allocateStableId()) + "-" + std::to_string(std::random_device{}());
+        if (std::filesystem::exists(temporary)) return false;
+        struct Cleanup
+        {
+            std::filesystem::path path;
+            ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); }
+        } cleanup{temporary};
+        std::ofstream file(temporary, std::ios::binary);
+        file.imbue(std::locale::classic());
         if (!file) return false;
 
         const auto& settings = p.getUserSettings();
@@ -1566,12 +1545,31 @@ namespace mw::serialization
         file << "  ]\n";
         file << "}\n";
 
-        return true;
+        file.flush();
+        file.close();
+        if (!file || detail::ProjectJson(readTextFile(temporary)).parse().empty()) return false;
+        std::error_code ec;
+        if (std::filesystem::exists(fp))
+        {
+            if (!std::filesystem::is_regular_file(fp)) return false;
+            auto backup = fp;
+            backup += ".bak";
+            auto backupTemp = temporary;
+            backupTemp += ".bak";
+            Cleanup cleanBackup{backupTemp};
+            if (!std::filesystem::copy_file(fp, backupTemp, ec) || ec) return false;
+            std::filesystem::rename(backupTemp, backup, ec);
+            if (ec) return false;
+        }
+        std::filesystem::rename(temporary, fp, ec);
+        return !ec;
+        }
+        catch (...) { return false; }
     }
 
     std::optional<mw::core::Project> ProjectSerializer::loadFromFile(const std::filesystem::path& filePath)
     {
-        const auto text = readTextFile(filePath);
+        const auto text = detail::ProjectJson(readTextFile(filePath)).parse();
 
         if (text.empty())
             return std::nullopt;
@@ -1579,7 +1577,9 @@ namespace mw::serialization
         const int sourceFormatVersion = getInt(text, "version", 9);
         mw::core::Project project(getString(text, "name", filePath.stem().string()));
         project.setStableId(static_cast<mw::core::StableId>(std::max<long long>(1, getLongLong(text, "projectId", static_cast<long long>(project.getStableId())))));
-        project.setTempoBpm(getInt(text, "tempoBpm", 120));
+        const auto tempo = integerField(text, "tempoBpm", 120);
+        if (!tempo || *tempo <= 0) return std::nullopt;
+        project.setTempoBpm(*tempo);
 
         const auto timeSignatureObject = extractObject(text, "timeSignature");
         if (!timeSignatureObject.empty())
@@ -1711,7 +1711,7 @@ namespace mw::serialization
             project.setAudioClips(std::move(clips));
         }
 
-        const auto tracksArray = extractLastArray(text, "tracks");
+        const auto tracksArray = extractArray(text, "tracks");
         const auto trackObjects = splitTopLevelObjects(tracksArray);
 
         for (const auto& trackObject : trackObjects)
@@ -1800,13 +1800,15 @@ namespace mw::serialization
 
             for (const auto& noteObject : noteObjects)
             {
+                const auto pitch = integerField(noteObject, "pitch", 60);
+                const auto velocity = integerField(noteObject, "velocity", 100);
+                const auto start = integerField(noteObject, "startTick", 0LL);
+                const auto duration = integerField(noteObject, "durationTicks", 960LL);
+                const auto channel = integerField(noteObject, "midiChannel", track.getInstrument().midiChannel);
+                if (!pitch || !velocity || !start || !duration || !channel) return std::nullopt;
                 track.addNote(
                     mw::core::NoteEvent(
-                        getInt(noteObject, "pitch", 60),
-                        getInt(noteObject, "velocity", 100),
-                        getLongLong(noteObject, "startTick", 0),
-                        getLongLong(noteObject, "durationTicks", 960),
-                        getInt(noteObject, "midiChannel", track.getInstrument().midiChannel),
+                        *pitch, *velocity, *start, *duration, *channel,
                         mw::core::articulationFromString(getString(noteObject, "articulation", "Normal"))
                     )
                 );

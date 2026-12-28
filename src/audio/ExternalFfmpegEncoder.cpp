@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <cstdint>
+#include <fstream>
 #include <cstdlib>
 #include <filesystem>
 #include <iomanip>
@@ -17,6 +20,55 @@
 
 namespace
 {
+    // Passthrough has no decoder to catch a damaged render. Walk the RIFF
+    // chunks without loading audio and require complete, nonempty PCM frames.
+    bool hasWaveFrames(const std::filesystem::path& path)
+    {
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        const auto length = file.tellg();
+        if (!file || length < std::streamoff(12)) return false;
+        unsigned char bytes[40]{};
+        auto read = [&](std::uint64_t offset, int count)
+        {
+            file.seekg(static_cast<std::streamoff>(offset));
+            return static_cast<bool>(file.read(reinterpret_cast<char*>(bytes), count));
+        };
+        auto u16 = [&](int i) -> std::uint32_t { return bytes[i] | (bytes[i+1] << 8); };
+        auto u32 = [&](int i) { return u16(i) | (u16(i+2) << 16); };
+        if (!read(0, 12) || std::memcmp(bytes, "RIFF", 4) || std::memcmp(bytes+8, "WAVE", 4))
+            return false;
+        const std::uint64_t end = 8ULL + u32(4);
+        if (end > static_cast<std::uint64_t>(length)) return false;
+        std::uint32_t alignment = 0;
+        for (std::uint64_t at = 12; at + 8 <= end; )
+        {
+            if (!read(at, 8)) return false;
+            const auto size = u32(4);
+            at += 8;
+            if (size > end - at) return false;
+            if (!std::memcmp(bytes, "fmt ", 4))
+            {
+                if (size < 16 || !read(at, size >= 40 ? 40 : 16)) return false;
+                auto format = u16(0);
+                if (format == 0xfffe)
+                {
+                    if (size < 40 || u16(16) < 22) return false;
+                    format = u32(24);
+                }
+                const auto channels = u16(2), bits = u16(14);
+                alignment = u16(12);
+                if ((format != 1 && format != 3) || (format == 3 && bits != 32 && bits != 64)
+                    || !channels || !u32(4) || !bits || bits % 8 || bits > 64
+                    || alignment != channels * (bits / 8)) return false;
+            }
+            else if (!std::memcmp(bytes, "data", 4))
+                return alignment && size >= alignment && size % alignment == 0;
+            at += size;
+            at += size & 1u;
+        }
+        return false;
+    }
+
     std::string quotePath(const std::filesystem::path& path)
     {
         return "\"" + path.string() + "\"";
@@ -406,11 +458,27 @@ namespace mw::audio
     bool ExternalFfmpegEncoder::validateRequest(const FfmpegEncodeRequest& request, std::string& errorMessage)
     {
         const bool wavPassthrough = request.format == EncodedAudioFormat::Wav
-            && (request.outputChannels != 1 && request.outputChannels != 2 || request.outputChannels == 2)
+            && request.outputChannels == 2
             && request.inputWavPath == request.outputPath;
 
+        std::error_code inputError;
+        if (!std::filesystem::is_regular_file(request.inputWavPath, inputError)
+            || std::filesystem::file_size(request.inputWavPath, inputError) < 12 || inputError)
+        {
+            errorMessage = "Missing or incomplete WAV input.";
+            return false;
+        }
+        if (request.outputChannels != 1 && request.outputChannels != 2)
+        {
+            errorMessage = "Choose mono or stereo output.";
+            return false;
+        }
         if (wavPassthrough)
-            return true;
+        {
+            if (hasWaveFrames(request.inputWavPath)) return true;
+            errorMessage = "WAV input has no complete readable PCM or floating-point frames.";
+            return false;
+        }
 
         if (request.ffmpegExePath.empty())
         {
@@ -510,11 +578,12 @@ namespace mw::audio
         result.commandLine = buildCommandLine(request);
 
         const bool wavPassthrough = request.format == EncodedAudioFormat::Wav
-            && (request.outputChannels != 1 && request.outputChannels != 2 || request.outputChannels == 2)
+            && request.outputChannels == 2
             && request.inputWavPath == request.outputPath;
 
         if (wavPassthrough)
         {
+            if (!validateRequest(request, result.message)) return result;
             result.success = true;
             result.exitCode = 0;
             result.message = "WAV selected; no FFmpeg conversion needed.";

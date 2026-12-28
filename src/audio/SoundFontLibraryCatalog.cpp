@@ -28,7 +28,7 @@ namespace mw::audio
         std::error_code ec;
         if (!std::filesystem::is_regular_file(file, ec) || ec)
             return false;
-        return !SoundFontPresetReader::readPresets(file).empty();
+        return SoundFontPresetReader::hasInstrumentData(file);
     }
 
     std::vector<std::filesystem::path> SoundFontLibraryCatalog::scan(

@@ -39,6 +39,8 @@ namespace mw::audio
         bitDepth = requestedBitDepth == 16 ? 16 : 24;
         outputPath = outputWavPath;
         samplesWritten = 0;
+        droppedFrames = 0;
+        monitorFailed = false;
         clearLiveEffectMonitor();
         writeEffectToOutputFile = liveEffectOptions.writeEffectToOutputFile;
         liveEffectMonitorGain = std::isfinite(static_cast<double>(liveEffectOptions.monitorOutputGain))
@@ -394,7 +396,10 @@ namespace mw::audio
             return;
 
         if (!scratchBuffer || scratchBuffer->getNumSamples() < numSamples || scratchBuffer->getNumChannels() < channelCount)
+        {
+            droppedFrames += numSamples;
             return;
+        }
 
         const auto gain = inputGainLinear.load();
         for (int ch = 0; ch < channelCount; ++ch)
@@ -419,8 +424,7 @@ namespace mw::audio
         }
 
         const float* const* writerData = scratchBuffer->getArrayOfReadPointers();
-        if (effectProcessingActive.load() && effectBuffer
-            && effectBuffer->getNumSamples() >= numSamples)
+        if (effectProcessingActive.load() && effectBuffer)
         {
             const int processChannels = juce::jlimit(1, effectBuffer->getNumChannels(), juce::jmax(1, effectProcessChannels));
             effectBuffer->setSize(processChannels, numSamples, false, false, true);
@@ -501,16 +505,17 @@ namespace mw::audio
             {
                 effectProcessingActive = false;
                 liveEffectMonitorActive = false;
-                recordEffectSummary = "Record Test effect chain failed; temporary playback uses the dry capture.";
-                liveEffectMonitorSummary = "Track Live Effects chain failed during monitoring; the project take continued recording dry.";
+                monitorFailed = true;
                 for (int ch = 0; ch < numOutputChannels; ++ch)
                     if (outputChannelData[ch] != nullptr)
                         juce::FloatVectorOperations::clear(outputChannelData[ch], numSamples);
             }
         }
 
-        writer->write(writerData, numSamples);
-        samplesWritten += numSamples;
+        if (writer->write(writerData, numSamples))
+            samplesWritten += numSamples;
+        else
+            droppedFrames += numSamples;
     }
 }
 

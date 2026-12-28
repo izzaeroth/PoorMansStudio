@@ -538,20 +538,6 @@ namespace
                 return {};
             }
 
-            const auto path = resolveAudioClipPath(job, clip);
-            if (path.empty())
-            {
-                ++clipIndex;
-                continue;
-            }
-
-            if (!std::filesystem::exists(path))
-            {
-                log(callbacks, "WARNING: AudioClip media not found for render/preview: " + path.string());
-                ++clipIndex;
-                continue;
-            }
-
             const auto& tracks = job.project.getTracks();
             const bool hasEffectTrack = clip.trackIndex >= 0 && clip.trackIndex < static_cast<int>(tracks.size());
             const auto* track = hasEffectTrack ? &tracks[static_cast<std::size_t>(clip.trackIndex)] : nullptr;
@@ -569,6 +555,13 @@ namespace
                 continue;
             }
 
+            const auto path = resolveAudioClipPath(job, clip);
+            std::error_code mediaError;
+            if (path.empty() || !std::filesystem::is_regular_file(path, mediaError))
+            {
+                errorMessage = "Missing audio for clip " + clip.name + " (" + path.string() + "). Restore the file or mute the track.";
+                return {};
+            }
             const auto sourceKind = mw::core::audioClipSourceTypeToString(clip.sourceType);
             const auto sourceKindTitle = sourceKind.empty()
                 ? std::string("AudioClip")
@@ -1465,7 +1458,7 @@ namespace mw::audio
                 status(callbacks, "Rendering stems with " + std::to_string(workerCount) + " parallel stem render job(s)...");
 
                 std::atomic<int> nextTaskIndex { 0 };
-                std::vector<std::thread> workers;
+                std::vector<std::jthread> workers;
                 workers.reserve(static_cast<std::size_t>(workerCount));
 
                 for (int workerIndex = 0; workerIndex < workerCount; ++workerIndex)
@@ -1479,7 +1472,16 @@ namespace mw::audio
                                 if (taskIndex >= static_cast<int>(stemTasks.size()))
                                     break;
 
-                                stemResults[static_cast<std::size_t>(taskIndex)] = renderStemTask(job, stemTasks[static_cast<std::size_t>(taskIndex)], cancelRequested, callbacks);
+                                auto& target = stemResults[static_cast<std::size_t>(taskIndex)];
+                                try
+                                {
+                                    target = renderStemTask(job, stemTasks[static_cast<std::size_t>(taskIndex)], cancelRequested, callbacks);
+                                }
+                                catch (...)
+                                {
+                                    target.success = false;
+                                    target.errorMessage = "Unexpected failure in the stem renderer.";
+                                }
                             }
                         }
                     );

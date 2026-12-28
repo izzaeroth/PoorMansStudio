@@ -251,7 +251,7 @@ namespace
         const auto tempZip = outputFolder.parent_path() / (outputFolder.filename().string() + ".zip");
         std::filesystem::copy_file(mxlPath, tempZip, std::filesystem::copy_options::overwrite_existing, ignored);
 
-        if (!std::filesystem::exists(tempZip))
+        if (ignored || !std::filesystem::exists(tempZip))
             return false;
 
         std::ostringstream command;
@@ -277,36 +277,39 @@ namespace
         if (std::filesystem::exists(containerPath))
         {
             const auto containerXml = readFile(containerPath);
-            const auto fullPath = between(containerXml, "full-path=\"", "\"");
-
-            if (!fullPath.empty())
-            {
-                const auto candidate = folder / std::filesystem::path(fullPath);
-
-                if (std::filesystem::exists(candidate))
-                    return candidate;
-            }
+            const auto attr = containerXml.find("full-path");
+            if (attr == std::string::npos) return {};
+            auto pos = containerXml.find_first_not_of(" \t\r\n", attr + 9);
+            if (pos == std::string::npos || containerXml[pos] != '=') return {};
+            pos = containerXml.find_first_not_of(" \t\r\n", pos + 1);
+            if (pos == std::string::npos || (containerXml[pos] != '"' && containerXml[pos] != '\'')) return {};
+            const auto end = containerXml.find(containerXml[pos], pos+1);
+            if (end == std::string::npos) return {};
+            auto fullPath = containerXml.substr(pos+1, end-pos-1);
+            std::replace(fullPath.begin(), fullPath.end(), '\\', '/');
+            if (fullPath.find(':') != std::string::npos) return {};
+            const auto relative = std::filesystem::path(fullPath).lexically_normal();
+            if (relative.has_root_path() || relative.empty() || *relative.begin() == "..") return {};
+            const auto candidate = folder / relative;
+            // A declared root is authoritative. Never silently import another score.
+            if (!std::filesystem::is_regular_file(candidate)) return {};
+            return candidate;
         }
 
-        std::vector<std::filesystem::path> candidates;
-
+        std::filesystem::path score;
         for (const auto& entry : std::filesystem::recursive_directory_iterator(folder))
         {
-            if (!entry.is_regular_file())
-                continue;
-
+            if (!entry.is_regular_file()) continue;
+            const auto relative = entry.path().lexically_relative(folder);
+            if (relative.empty() || *relative.begin() == "META-INF") continue;
             const auto ext = lowerExtension(entry.path());
-
-            if (ext == ".musicxml" || ext == ".xml")
-                candidates.push_back(entry.path());
+            if (ext != ".musicxml" && ext != ".xml") continue;
+            if (readFile(entry.path()).find("<score-partwise") == std::string::npos) continue;
+            if (!score.empty()) return {}; // Ambiguous package without a manifest.
+            score = entry.path();
         }
-
-        if (!candidates.empty())
-            return candidates.front();
-
-        return {};
+        return score;
     }
-
 namespace mw::import_export
 {
     std::optional<mw::core::Project> MusicXmlImporter::importFromFile(const std::filesystem::path& filePath)
@@ -379,6 +382,7 @@ namespace mw::import_export
                 const auto measureEnd = partBlock.find("</measure>", measurePos);
                 if (measureEnd == std::string::npos) break;
 
+                auto measureEndTick = currentTick;
                 const auto measureBlock = partBlock.substr(measurePos, measureEnd - measurePos);
 
                 const int newDivisions = intBetween(measureBlock, "<divisions>", "</divisions>", -1);
@@ -432,6 +436,7 @@ namespace mw::import_export
 
                         const auto block = measureBlock.substr(nextBackup, end - nextBackup);
                         const int durationDivisions = intBetween(block, "<duration>", "</duration>", 0);
+                        measureEndTick = std::max(measureEndTick, currentTick);
                         currentTick -= ticksFromDurationDivisions(durationDivisions, divisions);
                         if (currentTick < 0) currentTick = 0;
 
@@ -458,15 +463,17 @@ namespace mw::import_export
                         if (noteEnd == std::string::npos) break;
 
                         const auto noteBlock = measureBlock.substr(nextNote, noteEnd - nextNote);
+                        const bool isGrace = noteBlock.find("<grace") != std::string::npos;
                         const bool isRest = noteBlock.find("<rest") != std::string::npos;
                         const bool isChord = noteBlock.find("<chord") != std::string::npos;
 
                         const int durationDivisions = intBetween(noteBlock, "<duration>", "</duration>", divisions);
-                        const auto durationTicks = static_cast<std::int64_t>(
+                        const auto durationTicks = isGrace ? std::int64_t{1} : static_cast<std::int64_t>(
                             ticksFromDurationDivisions(durationDivisions, divisions)
                         );
 
                         const auto startTick = isChord ? previousNoteStart : currentTick;
+                        if (!isGrace) measureEndTick = std::max(measureEndTick, startTick + durationTicks);
                         const auto velocity = parseVelocity(noteBlock, currentVelocity);
 
                         if (!isRest)
@@ -486,7 +493,7 @@ namespace mw::import_export
                         if (!isChord)
                         {
                             previousNoteStart = currentTick;
-                            currentTick += durationTicks;
+                            if (!isGrace) currentTick += durationTicks;
                         }
 
                         cursor = noteEnd + std::string("</note>").size();
@@ -494,6 +501,7 @@ namespace mw::import_export
                     }
                 }
 
+                currentTick = std::max(currentTick, measureEndTick);
                 measurePos = measureEnd + std::string("</measure>").size();
             }
 

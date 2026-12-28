@@ -1,4 +1,5 @@
 #include "gui/MainComponent.h"
+#include "core/ProjectMediaHistory.h"
 #include "gui/AudioClipEditorComponent.h"
 #include "gui/TransportHelperText.h"
 #include "gui/AdditionalHelperText.h"
@@ -12114,6 +12115,8 @@ namespace mw::gui
 
     MainComponent::~MainComponent()
     {
+        acceptUiUpdates->store(false);
+        cancelRenderRequested = true;
         disarmCallbackMidiCapture();
         midiCaptureAsyncDispatcher.cancel();
         stopLiveMidiMonitoring(false);
@@ -17888,7 +17891,7 @@ namespace mw::gui
 
                 const auto result = mw::vst::VstInstrumentHost::renderTrackToWav(request);
 
-                juce::MessageManager::callAsync(
+                postWhileOpen(
                     [this, index, result]
                     {
                         logMessage(result.message);
@@ -19433,7 +19436,7 @@ namespace mw::gui
                 callbacks.log = [this](const std::string& message) { logMessage(message); };
                 callbacks.status = [this](const std::string& message)
                 {
-                    juce::MessageManager::callAsync([this, message]
+                    postWhileOpen([this, message]
                     {
                         renderStatusLabel.setText(message, juce::dontSendNotification);
                     });
@@ -19444,7 +19447,7 @@ namespace mw::gui
                     cancelRenderRequested,
                     callbacks);
 
-                juce::MessageManager::callAsync(
+                postWhileOpen(
                     [this,
                      liveClapTrackIndices = std::move(liveClapTrackIndices),
                      liveVstTrackIndices = std::move(liveVstTrackIndices),
@@ -19850,7 +19853,7 @@ namespace mw::gui
 
                 const auto result = mw::clap::ClapInstrumentHost::renderTrackToWav(request);
 
-                juce::MessageManager::callAsync(
+                postWhileOpen(
                     [this, index, outputPath, result]
                     {
                         logMessage(result.message);
@@ -20050,7 +20053,7 @@ namespace mw::gui
                     effectResult = mw::vst::VstInstrumentHost::processWavWithTrackEffectChain(request);
                 }
 
-                juce::MessageManager::callAsync(
+                postWhileOpen(
                     [this, index, inputPath, outputPath, bypassed, effectResult, slotNumber]
                     {
                         logMessage(effectResult.message);
@@ -21369,7 +21372,7 @@ namespace mw::gui
 
                 if (!loaded)
                 {
-                    logMessage("ERROR: Failed to open project.");
+                    logMessage("ERROR: Could not read project. Check the file, format (9-22) or backup copy.");
                     return;
                 }
 
@@ -21438,14 +21441,11 @@ namespace mw::gui
         std::error_code projectFolderError;
         const auto projectFilePath = std::filesystem::path(file.getFullPathName().toStdString());
         const auto projectFolderPath = std::filesystem::path(file.getParentDirectory().getFullPathName().toStdString());
-        std::filesystem::create_directories(projectFolderPath / "input" / "midi", projectFolderError);
-        std::filesystem::create_directories(projectFolderPath / "input" / "mxl", projectFolderError);
-        std::filesystem::create_directories(projectFolderPath / "input" / "audio" / "imported", projectFolderError);
-        std::filesystem::create_directories(projectFolderPath / "input" / "audio" / "recorded", projectFolderError);
-        std::filesystem::create_directories(projectFolderPath / "input" / "audio" / "temp", projectFolderError);
-        std::filesystem::create_directories(projectFolderPath / "input" / "album_art", projectFolderError);
-        // User-facing exports belong in workspace/exports by default.
-        // Project folders keep source/input media only.
+        for (const auto* folder : {"midi", "mxl", "audio/imported", "audio/recorded", "audio/temp", "album_art"})
+        {
+            std::filesystem::create_directories(projectFolderPath / "input" / folder, projectFolderError);
+            if (projectFolderError) break;
+        }
 
         if (projectFolderError)
         {
@@ -21455,38 +21455,125 @@ namespace mw::gui
 
         const bool shouldUseWorkspaceExports = exportFolderShouldResetToWorkspaceExports(projectFolderPath);
 
-        currentProject->setName(file.getFileNameWithoutExtension().toStdString());
-        baseNameBox.setText(file.getFileNameWithoutExtension(), juce::dontSendNotification);
-        currentProjectFilePath = projectFilePath;
-        currentProjectFolderPath = projectFolderPath;
-
-        if (!commitAppliedStagedAudioClipsToProjectFolder(projectFolderPath))
-            return false;
-
-        if (!commitStagedAlbumArtToProjectFolder(projectFolderPath))
-            return false;
-
-        if (shouldUseWorkspaceExports)
-            exportFolderBox.setText(mw::app::AppPaths::exportsFolder().string(), juce::dontSendNotification);
-
-        captureProjectUserSettings();
-        syncSequencesToProjectMetadata();
-        captureOpenVstPluginStatesForProjectSave();
-
-        if (mw::serialization::ProjectSerializer::saveToFile(
-                *currentProject,
-                projectFilePath
-            ))
+        const auto previousFile = currentProjectFilePath;
+        const auto previousFolder = currentProjectFolderPath;
+        const auto previousBase = baseNameBox.getText();
+        const auto previousExport = exportFolderBox.getText();
+        const auto previousArt = selectedAlbumArtPath;
+        const auto previousProject = *currentProject;
+        const auto oldRoot = getCurrentProjectFolder();
+        const auto stagedRoot = mw::app::AppPaths::tempFolder() / "recordings";
+        std::vector<std::filesystem::path> copied, staged;
+        auto rollback = [&]()
         {
-            clearProjectDirty();
-            refreshAudioRecorderWindowStatus();
-            logMessage("Saved project: " + file.getFullPathName());
-            logMessage("Project identity synced: folder, .mwproj filename, and project name are all \"" + file.getFileNameWithoutExtension() + "\".");
-            return true;
-        }
+            *currentProject = previousProject;
+            currentProjectFilePath = previousFile;
+            currentProjectFolderPath = previousFolder;
+            selectedAlbumArtPath = previousArt;
+            baseNameBox.setText(previousBase, juce::dontSendNotification);
+            exportFolderBox.setText(previousExport, juce::dontSendNotification);
+            for (const auto& path : copied)
+            {
+                std::error_code ignored;
+                std::filesystem::remove(path, ignored);
+            }
+            setProjectDirty(true);
+            logMessage("Save failed. Previous project and staged sources retained.");
+            return false;
+        };
+        try
+        {
+            auto copyExisting = [&](std::filesystem::path& relative, const std::filesystem::path& folder)
+            {
+                if (relative.empty()) return true;
+                if (relative.is_absolute())
+                {
+                    if (pathIsInsideFolder(relative, stagedRoot)) staged.push_back(relative);
+                    return true;
+                }
+                if (pathsReferToSameLocation(oldRoot, projectFolderPath)) return true;
+                const auto source = (oldRoot / relative).lexically_normal();
+                if (!pathIsInsideFolder(source, oldRoot)) return false;
+                std::error_code ec;
+                const auto destFolder = projectFolderPath / "input" / folder;
+                auto target = destFolder / source.filename();
+                if (std::filesystem::exists(target, ec))
+                    target = destFolder / (juce::Uuid().toString().toStdString() + "_" + source.filename().string());
+                if (!std::filesystem::copy_file(source, target, ec) || ec)
+                {
+                    logMessage("Cannot copy project media: " + juce::String(source.string()));
+                    return false;
+                }
+                copied.push_back(target);
+                relative = target.lexically_relative(projectFolderPath);
+                return true;
+            };
+            for (auto& clip : currentProject->getAudioClips())
+            {
+                const auto oldPath = clip.projectRelativePath;
+                if (!copyExisting(clip.projectRelativePath,
+                    clip.sourceType == mw::core::AudioClipSourceType::Recorded ? "audio/recorded" : "audio/imported"))
+                    return rollback();
+                if (!oldPath.empty() && oldPath.is_relative() && !clip.originalSourcePath.empty()
+                    && pathsReferToSameLocation(clip.originalSourcePath, oldRoot / oldPath))
+                    clip.originalSourcePath = projectFolderPath / clip.projectRelativePath;
+            }
+            if (attachAlbumArtToggle.getToggleState() && !copyExisting(selectedAlbumArtPath, "album_art"))
+                return rollback();
+            currentProject->setName(file.getFileNameWithoutExtension().toStdString());
+            baseNameBox.setText(file.getFileNameWithoutExtension(), juce::dontSendNotification);
+            currentProjectFilePath = projectFilePath;
+            currentProjectFolderPath = projectFolderPath;
+            if (!commitAppliedStagedAudioClipsToProjectFolder(projectFolderPath)
+                || !commitStagedAlbumArtToProjectFolder(projectFolderPath))
+                return rollback();
 
-        logMessage("ERROR: Failed to save project.");
-        return false;
+            if (shouldUseWorkspaceExports)
+                exportFolderBox.setText(mw::app::AppPaths::exportsFolder().string(), juce::dontSendNotification);
+
+            captureProjectUserSettings();
+            syncSequencesToProjectMetadata();
+            captureOpenVstPluginStatesForProjectSave();
+
+            if (mw::serialization::ProjectSerializer::saveToFile(
+                    *currentProject,
+                    projectFilePath
+                ))
+            {
+                // Cleanup happens only after the project file has been replaced.
+                copied.clear();
+            }
+            else return rollback();
+        }
+        catch (...) { return rollback(); }
+        // Only touch history after the file commit. Never roll back a successful
+        // disk save if history cannot be migrated.
+        bool historyValid = true;
+        try
+        {
+            const bool moved = !pathsReferToSameLocation(oldRoot, projectFolderPath);
+            for (auto* stack : { &trackManagerUndoStack, &trackManagerRedoStack })
+                for (auto& entry : *stack)
+                    if (!mw::core::rebaseHistoryMedia(entry.project, previousProject, *currentProject, moved))
+                        historyValid = false;
+        }
+        catch (...) { historyValid = false; }
+        if (!historyValid)
+        {
+            trackManagerUndoStack.clear();
+            trackManagerRedoStack.clear();
+            logMessage("Saved project. Track Manager history cleared because some media could not be remapped safely.");
+        }
+        for (const auto& path : staged)
+        {
+            if (path == activeRecordingTempWavPath || path == activeRecordingSourceWavPath) continue;
+            std::error_code ignored;
+            std::filesystem::remove(path, ignored);
+        }
+        clearProjectDirty();
+        refreshAudioRecorderWindowStatus();
+        logMessage("Saved project: " + file.getFullPathName());
+        return true;
     }
 
     void MainComponent::saveProjectToFileWithOverwriteWarning(juce::File file, std::function<void()> afterSuccessfulSave)
@@ -21620,7 +21707,7 @@ namespace mw::gui
     {
         clearProjectDirty();
 
-        juce::MessageManager::callAsync(
+        postWhileOpen(
             [this]
             {
                 suppressDirtyTracking = false;
@@ -23025,25 +23112,7 @@ namespace mw::gui
             return false;
         }
 
-        const auto stagedPath = selectedAlbumArtPath;
         selectedAlbumArtPath = std::filesystem::path("input") / "album_art" / targetPath.filename();
-
-        std::error_code removeError;
-        if (!std::filesystem::remove(stagedPath, removeError) && removeError)
-            logMessage(juce::String("WARNING: Migrated album art, but could not remove staged image: ") + juce::String(stagedPath.string()) + " (" + juce::String(removeError.message()) + ")");
-        else
-        {
-            removeEmptyDirectoriesUpTo(stagedPath.parent_path(), stagedRoot);
-            const auto stagedSessionFolder = stagedAudioClipSessionFolderForPath(stagedPath, stagedRoot);
-            if (audioRecordingSessionFolderPath
-                && !stagedSessionFolder.empty()
-                && pathsReferToSameLocation(*audioRecordingSessionFolderPath, stagedSessionFolder)
-                && !folderContainsAnyRegularFile(stagedSessionFolder))
-            {
-                std::filesystem::remove_all(stagedSessionFolder, removeError);
-                audioRecordingSessionFolderPath.reset();
-            }
-        }
 
         logMessage(juce::String("Album Art: committed MP3 cover image to: ") + juce::String(targetPath.string()));
         return true;
@@ -23178,7 +23247,9 @@ void MainComponent::importMusicXmlOnly()
 
         if (extension == ".mid" || extension == ".midi")
         {
-            project = mw::import_export::MidiImporter::importFromFile(musicXmlPath);
+            std::string midiWarning;
+            project = mw::import_export::MidiImporter::importFromFile(musicXmlPath, &midiWarning);
+            if (!midiWarning.empty()) logMessage(juce::String(midiWarning));
 
             if (!project)
             {
@@ -23345,8 +23416,7 @@ void MainComponent::importMusicXmlOnly()
         bool committedAny = false;
         bool committedImported = false;
         bool committedRecorded = false;
-        std::vector<std::filesystem::path> committedStagedParents;
-        std::set<std::filesystem::path> committedStagedSessions;
+
 
         for (auto& clip : currentProject->getAudioClips())
         {
@@ -23399,7 +23469,6 @@ void MainComponent::importMusicXmlOnly()
                 );
             }
 
-            const auto stagedPath = clip.projectRelativePath;
             const auto previousOriginalSourcePath = clip.originalSourcePath;
             const bool previousOriginalWasStaged = !previousOriginalSourcePath.empty()
                 && previousOriginalSourcePath.is_absolute()
@@ -23432,17 +23501,6 @@ void MainComponent::importMusicXmlOnly()
             mw::core::normalizeAudioClipTrim(clip);
             clip.missingMedia = false;
 
-            std::error_code removeError;
-            if (!std::filesystem::remove(stagedPath, removeError) && removeError)
-                logMessage("WARNING: Migrated staged AudioClip media, but could not remove temp source file: " + juce::String(stagedPath.string()) + " (" + juce::String(removeError.message()) + ")");
-            else
-            {
-                committedStagedParents.push_back(stagedPath.parent_path());
-                const auto stagedSessionFolder = stagedAudioClipSessionFolderForPath(stagedPath, stagedAudioClipRoot);
-                if (!stagedSessionFolder.empty())
-                    committedStagedSessions.insert(stagedSessionFolder);
-            }
-
             committedAny = true;
             committedImported = committedImported || isImportedClip;
             committedRecorded = committedRecorded || !isImportedClip;
@@ -23460,111 +23518,6 @@ void MainComponent::importMusicXmlOnly()
 
             logMessage("Committed applied staged AudioClip media to: " + destinations);
 
-            for (const auto& parent : committedStagedParents)
-                removeEmptyDirectoriesUpTo(parent, stagedAudioClipRoot);
-
-            auto projectStillReferencesStagedFolder = [this](const std::filesystem::path& folder)
-            {
-                if (!currentProject || folder.empty())
-                    return false;
-
-                for (const auto& clip : currentProject->getAudioClips())
-                {
-                    if (!clip.projectRelativePath.empty()
-                        && clip.projectRelativePath.is_absolute()
-                        && pathIsInsideFolder(clip.projectRelativePath, folder))
-                        return true;
-
-                    // originalSourcePath is historical source/audit metadata, not an active
-                    // saved-project media reference.  A stale staged originalSourcePath must not
-                    // prevent cleanup after the clip's projectRelativePath has been migrated.
-                }
-
-                return false;
-            };
-
-            auto activeRecorderStillNeedsStagedFolder = [this](const std::filesystem::path& folder)
-            {
-                if (folder.empty())
-                    return false;
-
-                if (audioClipRecorder && audioClipRecorder->isRecording()
-                    && audioRecordingSessionFolderPath
-                    && (pathsReferToSameLocation(*audioRecordingSessionFolderPath, folder)
-                        || pathIsInsideFolder(*audioRecordingSessionFolderPath, folder)))
-                    return true;
-
-                if (audioRecordingTakeDirty)
-                {
-                    if (!activeRecordingTempWavPath.empty() && pathIsInsideFolder(activeRecordingTempWavPath, folder))
-                        return true;
-                    if (!activeRecordingSourceWavPath.empty() && pathIsInsideFolder(activeRecordingSourceWavPath, folder))
-                        return true;
-                }
-
-                return false;
-            };
-
-            for (const auto& sessionFolder : committedStagedSessions)
-            {
-                std::error_code sessionError;
-                if (!std::filesystem::exists(sessionFolder, sessionError) || sessionError)
-                    continue;
-
-                if (projectStillReferencesStagedFolder(sessionFolder) || activeRecorderStillNeedsStagedFolder(sessionFolder))
-                    continue;
-
-                // Once every applied clip from an AudioClip staging session has been
-                // migrated into the saved project folder, the whole temp session is
-                // disposable.  Remove it rather than leaving the original staged
-                // recording beside a newly rendered arrangement copy.
-                std::filesystem::remove_all(sessionFolder, sessionError);
-                if (sessionError)
-                {
-                    logMessage("WARNING: Migrated staged AudioClip media, but could not remove temp staging folder: "
-                        + juce::String(sessionFolder.string())
-                        + " (" + juce::String(sessionError.message()) + ")");
-                }
-                else if (audioRecordingSessionFolderPath
-                         && pathsReferToSameLocation(*audioRecordingSessionFolderPath, sessionFolder))
-                {
-                    audioRecordingSessionFolderPath.reset();
-                }
-            }
-
-            if (audioRecordingSessionFolderPath && !audioRecordingSessionFolderPath->empty())
-            {
-                std::error_code sessionError;
-                if (std::filesystem::exists(*audioRecordingSessionFolderPath, sessionError)
-                    && !folderContainsAnyRegularFile(*audioRecordingSessionFolderPath))
-                {
-                    std::filesystem::remove_all(*audioRecordingSessionFolderPath, sessionError);
-                    audioRecordingSessionFolderPath.reset();
-                }
-            }
-
-            // Save/Save As may migrate staged arrangement renders that were attached
-            // before this app session remembered the staging folder.  Remove any empty
-            // leftover directories under workspace/temp/recordings, but never remove
-            // folders that still contain regular files.
-            std::error_code scanError;
-            if (std::filesystem::exists(stagedAudioClipRoot, scanError) && !scanError)
-            {
-                std::vector<std::filesystem::path> stagedDirs;
-                for (std::filesystem::recursive_directory_iterator it(stagedAudioClipRoot, std::filesystem::directory_options::skip_permission_denied, scanError), end; !scanError && it != end; it.increment(scanError))
-                {
-                    if (it->is_directory(scanError) && !scanError)
-                        stagedDirs.push_back(it->path());
-                }
-
-                std::sort(stagedDirs.begin(), stagedDirs.end(), [](const auto& a, const auto& b)
-                {
-                    return a.string().size() > b.string().size();
-                });
-
-                for (const auto& folder : stagedDirs)
-                    removeEmptyDirectoriesUpTo(folder, stagedAudioClipRoot);
-            }
         }
 
         return true;
@@ -24595,6 +24548,8 @@ void MainComponent::openAudioRecorderWindow()
         content->setTrackLiveEffectEnabled(audioRecorderTrackLiveEffectEnabled);
         content->setTestModeActive(audioRecorderTestActive || audioRecorderTestPlaybackActive);
         content->setRecordingPaused(audioClipRecorder && audioClipRecorder->isRecording() && audioClipRecorder->isPaused() && !audioRecorderTestActive);
+        if (audioClipRecorder && audioClipRecorder->getDroppedFrames() > 0 && audioClipRecorder->isRecording())
+            status << "\nWARNING: Recording dropout. Dropped frames: " << static_cast<juce::int64>(audioClipRecorder->getDroppedFrames());
         content->setStatusText(status);
         content->setDurationText(audioClipRecorder ? formatSecondsFromSamples(audioClipRecorder->getSamplesWritten(), audioClipRecorder->getSampleRate()) : juce::String("0.00s"));
     }
@@ -24852,6 +24807,14 @@ void MainComponent::openAudioRecorderWindow()
         }
 
         stopAudioClipRecorder();
+        if (audioClipRecorder->getDroppedFrames() > 0)
+        {
+            const auto warning = juce::String("Recording is incomplete. Dropped frames: ")
+                + juce::String(static_cast<juce::int64>(audioClipRecorder->getDroppedFrames()))
+                + ". The remaining audio is available. Review it before applying.";
+            logMessage(warning);
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "Recording dropout", warning);
+        }
         activeRecordingSourceWavPath = activeRecordingTempWavPath;
         audioRecordingTakeStopped = true;
         audioRecordingTakeDirty = true;
@@ -25299,7 +25262,7 @@ void MainComponent::openAudioRecorderWindow()
 
                 callbacks.status = [this](const std::string& message)
                 {
-                    juce::MessageManager::callAsync(
+                    postWhileOpen(
                         [this, message]
                         {
                             renderStatusLabel.setText(message, juce::dontSendNotification);
@@ -25309,7 +25272,7 @@ void MainComponent::openAudioRecorderWindow()
 
                 const auto result = mw::audio::RenderJobRunner::run(job, cancelRenderRequested, callbacks);
 
-                juce::MessageManager::callAsync(
+                postWhileOpen(
                     [this, result, label, playWhenDone, previewDurationBeats]
                     {
                         if (result.cancelled)
@@ -38016,7 +37979,7 @@ void MainComponent::selectTrackFromManagerPage()
             {
                 const auto trimResult = mw::audio::ExternalFfmpegEncoder::trimToWav(trimRequest);
 
-                juce::MessageManager::callAsync(
+                postWhileOpen(
                     [this, trimResult, outputPath, clipCopy, label, tempo, fallbackPreviewBeats]
                     {
                         logMessage("FFmpeg AudioClip Editor preview trim command: " + trimResult.commandLine);
@@ -38368,7 +38331,7 @@ void MainComponent::selectTrackFromManagerPage()
 
                 std::filesystem::remove_all(scratchFolder, ec);
 
-                juce::MessageManager::callAsync(
+                postWhileOpen(
                     [this, result, outputPath, placementSourceClip, tempo]
                     {
                         logMessage(result.message);
@@ -38758,7 +38721,7 @@ void MainComponent::selectTrackFromManagerPage()
 
                 std::filesystem::remove_all(scratchFolder, ec);
 
-                juce::MessageManager::callAsync(
+                postWhileOpen(
                     [this, result, placementSourceClip]
                     {
                         logMessage(result.message);
@@ -39054,7 +39017,7 @@ void MainComponent::selectTrackFromManagerPage()
 
                     std::filesystem::remove_all(scratchFolder, ec);
 
-                    juce::MessageManager::callAsync(
+                    postWhileOpen(
                         [this, result, sourceClipCopy, label]
                         {
                             if (!result.ffmpegCommandLine.empty())
@@ -39165,7 +39128,7 @@ void MainComponent::selectTrackFromManagerPage()
             {
                 const auto enhanceResult = mw::audio::ExternalFfmpegEncoder::enhancePreviewToWav(ffmpegRequest);
 
-                juce::MessageManager::callAsync(
+                postWhileOpen(
                     [this, enhanceResult, outputPath, sourceClipCopy, label, tempo, fallbackPreviewBeats]
                     {
                         logMessage("FFmpeg AudioClip Enhancement preview command: " + enhanceResult.commandLine);
@@ -39774,7 +39737,11 @@ std::optional<mw::core::Project> MainComponent::importProjectFromPath(const std:
         std::optional<mw::core::Project> imported;
 
         if (extension == ".mid" || extension == ".midi")
-            imported = mw::import_export::MidiImporter::importFromFile(path);
+        {
+            std::string midiWarning;
+            imported = mw::import_export::MidiImporter::importFromFile(path, &midiWarning);
+            if (!midiWarning.empty()) logMessage(juce::String(midiWarning));
+        }
         else if (extension == ".musicxml" || extension == ".xml" || extension == ".mxl")
             imported = mw::import_export::MusicXmlImporter::importFromFile(path);
         else
@@ -42881,7 +42848,7 @@ void MainComponent::renderPianoRollPreview()
                     }
                 }
 
-                juce::MessageManager::callAsync(
+                postWhileOpen(
                     [this, success, finalMessage, previewWavPath]
                     {
                         logMessage(finalMessage);
@@ -43446,7 +43413,7 @@ void MainComponent::renderPianoRollPreview()
             return;
         }
 
-        juce::MessageManager::callAsync(
+        postWhileOpen(
             [this, message]
             {
                 const auto colour = getConsoleColourForMessage(message);

@@ -4,6 +4,7 @@
 #include <cctype>
 #include <fstream>
 #include <set>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -131,15 +132,25 @@ namespace
         const std::filesystem::path& sfzPath,
         const std::filesystem::path& rootSidecarFolder,
         mw::audio::SfzValidationResult& result,
-        std::set<std::filesystem::path>& visited
+        std::set<std::filesystem::path>& active,
+        std::optional<std::filesystem::path>& definedBase,
+        int& remaining
     )
     {
-        auto normalizedPath = std::filesystem::absolute(sfzPath).lexically_normal();
-
-        if (visited.count(normalizedPath) > 0)
+        std::error_code ec;
+        auto normalizedPath = std::filesystem::weakly_canonical(sfzPath, ec);
+        if (ec || remaining-- <= 0 || !active.insert(normalizedPath).second)
+        {
+            ++result.missingSamples;
             return;
-
-        visited.insert(normalizedPath);
+        }
+        // Includes expand in place. Only suppress recursion on the current path.
+        struct PopInclude
+        {
+            std::set<std::filesystem::path>& stack;
+            const std::filesystem::path& path;
+            ~PopInclude() { stack.erase(path); }
+        } pop{active, normalizedPath};
 
         std::ifstream file(sfzPath);
 
@@ -151,6 +162,7 @@ namespace
         }
 
         const auto baseFolder = sfzPath.parent_path();
+
 
         std::string line;
         while (std::getline(file, line))
@@ -165,27 +177,50 @@ namespace
                 if (fullIncludePath.empty())
                     fullIncludePath = bestDisplayPathForMissing(baseFolder, rootSidecarFolder, includePath);
 
-                scanSfzFile(fullIncludePath, rootSidecarFolder, result, visited);
+                scanSfzFile(fullIncludePath, rootSidecarFolder, result, active, definedBase, remaining);
             }
 
-            const auto samplePath = extractValueAfterKey(line, "sample=");
-            if (!samplePath.empty())
+            const auto normalized = lower(line);
+            std::size_t at = 0;
+            while (at < line.size())
             {
+                auto eq = normalized.find('=', at);
+                if (eq == std::string::npos) break;
+                auto keyStart = normalized.find_last_of(" \t>", eq);
+                keyStart = keyStart == std::string::npos ? 0 : keyStart + 1;
+                auto key = normalized.substr(keyStart, eq - keyStart);
+                auto begin = line.find_first_not_of(" \t", eq + 1);
+                if (begin == std::string::npos) break;
+                auto end = begin;
+                if (line[begin] == '"')
+                {
+                    end = line.find('"', ++begin);
+                    if (end == std::string::npos) { ++result.missingSamples; break; }
+                    at = end + 1;
+                }
+                else
+                {
+                    end = line.find('<', begin);
+                    const auto next = line.find('=', begin);
+                    if (next < end)
+                    {
+                        const auto space = line.find_last_of(" \t", next);
+                        if (space != std::string::npos && space >= begin) end = space;
+                    }
+                    if (end == std::string::npos) end = line.size();
+                    at = end;
+                }
+                auto value = trim(line.substr(begin, end - begin));
+                if (key == "default_path") definedBase = baseFolder / value;
+                if (key != "sample" || value.empty() || value.front() == '*') continue;
+                const auto sampleBase = definedBase.value_or(baseFolder);
                 ++result.sampleReferences;
-
-                // SFZ sample paths are normally relative to the current .sfz file.
-                // Poor Man's Studio also supports a sidecar pack folder beside the
-                // top-level .sfz, for example:
-                //   workspace/sfz/MyKit.sfz
-                //   workspace/sfz/MyKit/<instrument folders and included pack files>
-                const auto fullSamplePath = resolveExistingPath(baseFolder, rootSidecarFolder, samplePath);
-
-                if (fullSamplePath.empty())
+                auto resolved = resolveExistingPath(sampleBase, rootSidecarFolder, value);
+                if (resolved.empty() || !std::filesystem::is_regular_file(resolved, ec))
                 {
                     ++result.missingSamples;
-
                     if (result.missingSamplePaths.size() < 25)
-                        result.missingSamplePaths.push_back(bestDisplayPathForMissing(baseFolder, rootSidecarFolder, samplePath));
+                        result.missingSamplePaths.push_back(sampleBase / value);
                 }
             }
         }
@@ -210,9 +245,11 @@ namespace mw::audio
             return result;
         }
 
-        std::set<std::filesystem::path> visited;
+        std::set<std::filesystem::path> active;
+        std::optional<std::filesystem::path> definedBase;
+        int remaining = 128;
         const auto rootSidecarFolder = sidecarPackFolderFor(sfzPath);
-        scanSfzFile(sfzPath, rootSidecarFolder, result, visited);
+        scanSfzFile(sfzPath, rootSidecarFolder, result, active, definedBase, remaining);
 
         result.ok = result.missingSamples == 0;
 

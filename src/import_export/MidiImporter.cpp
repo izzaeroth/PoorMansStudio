@@ -8,6 +8,7 @@
 #include <fstream>
 #include <array>
 #include <map>
+#include <deque>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -101,7 +102,7 @@ namespace
             return {};
 
         std::vector<std::uint8_t> data(static_cast<std::size_t>(size));
-        file.read(reinterpret_cast<char*>(data.data()), size);
+        if (!file.read(reinterpret_cast<char*>(data.data()), size)) return {};
         return data;
     }
 
@@ -130,10 +131,10 @@ namespace
             value = (value << 7) | (byte & 0x7F);
 
             if ((byte & 0x80) == 0)
-                break;
+                return value;
         }
 
-        return value;
+        return 0xffffffffu;
     }
 
     std::string makeTrackName(int trackNumber, int channel, int program)
@@ -372,8 +373,9 @@ namespace
 
 namespace mw::import_export
 {
-    std::optional<mw::core::Project> MidiImporter::importFromFile(const std::filesystem::path& filePath)
+    std::optional<mw::core::Project> MidiImporter::importFromFile(const std::filesystem::path& filePath, std::string* warning)
     {
+        if (warning) warning->clear();
         const auto data = readFile(filePath);
 
         if (data.size() < 14)
@@ -384,29 +386,38 @@ namespace mw::import_export
 
         const auto headerSize = readBE32(data, 4);
         const auto format = readBE16(data, 8);
-        (void) format;
+        if (format > 1 || headerSize > data.size() - 8) return std::nullopt;
         const auto trackCount = readBE16(data, 10);
         const auto division = readBE16(data, 12);
 
         if (headerSize < 6 || trackCount == 0 || division == 0 || (division & 0x8000))
             return std::nullopt;
 
-        const double tickScale =
-            static_cast<double>(mw::core::Project::ticksPerQuarterNote) /
-            static_cast<double>(division);
-
+        if (format == 0 && trackCount != 1) return std::nullopt;
+        std::optional<int> firstTempo;
+        std::optional<std::pair<int, int>> firstMeter;
+        // A later track may supply the only time-zero event. Compare all
+        // changes with the final initial values, independent of chunk order.
+        std::optional<int> observedTempo;
+        std::optional<std::pair<int, int>> observedMeter;
+        bool flattened = false;
         mw::core::Project project(filePath.stem().string());
 
         std::size_t pos = 8 + headerSize;
 
-        for (int trackIndex = 0; trackIndex < static_cast<int>(trackCount) && pos + 8 <= data.size(); ++trackIndex)
+        for (int trackIndex = 0; trackIndex < static_cast<int>(trackCount); ++trackIndex)
         {
+            if (data.size() - pos < 8) return std::nullopt;
             if (std::string(reinterpret_cast<const char*>(&data[pos]), reinterpret_cast<const char*>(&data[pos + 4])) != "MTrk")
-                break;
+                return std::nullopt;
 
             const auto trackSize = readBE32(data, pos + 4);
             const auto trackStart = pos + 8;
-            const auto trackEnd = std::min<std::size_t>(trackStart + trackSize, data.size());
+            if (trackSize > data.size() - trackStart) return std::nullopt;
+            const auto trackEnd = trackStart + trackSize;
+            std::int64_t remainder = division / 2;
+            bool ended = false;
+            bool atSourceStart = true;
 
             std::int64_t currentTick = 0;
             std::uint8_t runningStatus = 0;
@@ -428,7 +439,7 @@ namespace mw::import_export
             initialChannelProgramBanks.fill(0);
             channelBankMsb.fill(0);
             channelBankLsb.fill(0);
-            std::map<int, ActiveNote> activeNotes;
+            std::map<int, std::deque<ActiveNote>> activeNotes;
             std::vector<mw::core::NoteEvent> notes;
             std::vector<mw::core::MidiControllerEvent> controllerEvents;
             std::vector<RawCcEvent> rawControllerEvents;
@@ -452,7 +463,11 @@ namespace mw::import_export
             while (tpos < trackEnd)
             {
                 const auto delta = readVariableLength(data, tpos, trackEnd);
-                currentTick += static_cast<std::int64_t>(static_cast<double>(delta) * tickScale);
+                if (delta == 0xffffffffu) return std::nullopt;
+                if (delta != 0) atSourceStart = false;
+                const auto scaled = static_cast<std::int64_t>(delta) * mw::core::Project::ticksPerQuarterNote + remainder;
+                currentTick += scaled / division;
+                remainder = scaled % division;
 
                 if (tpos >= trackEnd)
                     break;
@@ -478,7 +493,17 @@ namespace mw::import_export
 
                     const auto metaType = data[tpos++];
                     const auto length = readVariableLength(data, tpos, trackEnd);
+                    if (length == 0xffffffffu || length > trackEnd - tpos) return std::nullopt;
+                    runningStatus = 0;
 
+                    if (metaType == 0x2F)
+                    {
+                        if (length != 0 || tpos != trackEnd) return std::nullopt;
+                        ended = true;
+                        break;
+                    }
+                    if ((metaType == 0x51 && length != 3) || (metaType == 0x58 && length != 4))
+                        return std::nullopt;
                     if (metaType == 0x7F)
                     {
                         pendingPmsSetupControllerMarker = parsePmsSetupControllerMarker(data, tpos, length, trackEnd, currentTick);
@@ -508,16 +533,21 @@ namespace mw::import_export
                             | (static_cast<int>(data[tpos + 1]) << 8)
                             | static_cast<int>(data[tpos + 2]);
 
-                        if (microsecondsPerQuarter > 0)
-                            project.setTempoBpm(60000000 / microsecondsPerQuarter);
+                        if (microsecondsPerQuarter == 0) return std::nullopt;
+                        if (atSourceStart && !firstTempo) firstTempo = microsecondsPerQuarter;
+                        if (!observedTempo) observedTempo = microsecondsPerQuarter;
+                        flattened |= *observedTempo != microsecondsPerQuarter;
                     }
                     else if (metaType == 0x58 && length >= 2 && tpos + 2 <= trackEnd)
                     {
                         const int numerator = data[tpos];
+                        if (numerator == 0 || data[tpos + 1] > 7) return std::nullopt;
                         const int denominator = 1 << data[tpos + 1];
 
-                        if (numerator > 0 && denominator > 0)
-                            project.setTimeSignature({numerator, denominator});
+                        const auto meter = std::make_pair(numerator, denominator);
+                        if (atSourceStart && !firstMeter) firstMeter = meter;
+                        if (!observedMeter) observedMeter = meter;
+                        flattened |= *observedMeter != meter;
                     }
 
                     tpos += length;
@@ -529,12 +559,17 @@ namespace mw::import_export
                     pendingPmsSetupControllerMarker.reset();
                     pendingPmsSetupProgramMarker.reset();
                     const auto length = readVariableLength(data, tpos, trackEnd);
+                    if (length == 0xffffffffu || length > trackEnd - tpos) return std::nullopt;
+                    runningStatus = 0;
                     tpos += length;
                     continue;
                 }
 
                 const int eventType = status & 0xF0;
                 const int channel = status & 0x0F;
+                const std::size_t count = eventType == 0xc0 || eventType == 0xd0 ? 1 : 2;
+                if (status >= 0xf0 || count > trackEnd - tpos || data[tpos] >= 128
+                    || (count == 2 && data[tpos + 1] >= 128)) return std::nullopt;
 
                 if (primaryChannel < 0)
                     primaryChannel = channel;
@@ -558,7 +593,7 @@ namespace mw::import_export
                         if (firstNoteChannel < 0)
                             firstNoteChannel = channel;
 
-                        activeNotes[key] = {pitch, velocity, currentTick};
+                        activeNotes[key].push_back({pitch, velocity, currentTick});
                     }
                     else
                     {
@@ -566,7 +601,8 @@ namespace mw::import_export
 
                         if (activeIt != activeNotes.end())
                         {
-                            const auto& active = activeIt->second;
+                            // Pair repeated pitches with note-offs in arrival order.
+                            const auto& active = activeIt->second.front();
                             const auto duration = std::max<std::int64_t>(1, currentTick - active.startTick);
 
                             notes.emplace_back(
@@ -578,7 +614,8 @@ namespace mw::import_export
                                 mw::core::Articulation::Normal
                             );
 
-                            activeNotes.erase(activeIt);
+                            activeIt->second.pop_front();
+                            if (activeIt->second.empty()) activeNotes.erase(activeIt);
                         }
                     }
                 }
@@ -721,6 +758,7 @@ namespace mw::import_export
                 }
             }
 
+            if (!ended) return std::nullopt;
             reconstructAdvancedControllers(rawControllerEvents, controllerEvents, controller14BitEvents, rpnEvents, nrpnEvents);
 
             if (!notes.empty() || !controllerEvents.empty() || !controller14BitEvents.empty() || !rpnEvents.empty() || !nrpnEvents.empty()
@@ -809,6 +847,14 @@ namespace mw::import_export
         if (project.getTracks().empty())
             return std::nullopt;
 
+        const auto tempo = firstTempo.value_or(500000);
+        const auto meter = firstMeter.value_or(std::make_pair(4, 4));
+        project.setTempoBpm((60000000 + tempo / 2) / tempo);
+        project.setTimeSignature({meter.first, meter.second});
+        flattened |= (observedTempo && *observedTempo != tempo)
+                  || (observedMeter && *observedMeter != meter);
+        if (flattened && warning)
+            *warning = "MIDI tempo or meter changes detected. Only the initial tempo and time signature were imported.";
         return project;
     }
 }

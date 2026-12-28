@@ -16,6 +16,7 @@ namespace mw::audio
     class SoundFontPresetReader
     {
     public:
+        static bool hasInstrumentData(const std::filesystem::path& path);
         static std::vector<SoundFontPreset> readPresets(const std::filesystem::path& sf2Path);
     };
 }
